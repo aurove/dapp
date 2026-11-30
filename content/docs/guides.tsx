@@ -892,7 +892,8 @@ export const GUIDE_PAGES: DocPageDefinition[] = [
         <h2>If redeem reverts</h2>
         <ul>
           <li>
-            Mezo first-hour distribution window or a second managed operation in the same epoch.
+            Mezo first-hour distribution window. Inventory deposited or voted in the current epoch
+            is shown in the selector as locked until the next epoch and cannot be chosen.
           </li>
           <li>Selected inventory larger than your redeemable ERC-1155 balance.</li>
           <li>

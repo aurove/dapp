@@ -18,6 +18,7 @@ import { makeAddressWriteStep, makeContractWriteStep, type TxStep } from "@/lib/
 import { formatCompactUsd } from "@/lib/market/format";
 import { formatCompactRawTokenAmount, parseAmountRaw } from "@/lib/web3/value-parsers";
 import {
+  REDEEM_EPOCH_LOCK_REASON,
   type EarnAprBasisMap,
   type EarnProduct,
   type EarnVariant,
@@ -32,6 +33,8 @@ type VenftSelectOption = {
   tokenId: string;
   amountLabel: string;
   exceedsBalance: boolean;
+  blockedUntilNextEpoch: boolean;
+  disabledReason: string | null;
 };
 
 const venftSelectStyles: StylesConfig<VenftSelectOption, true> = {
@@ -186,15 +189,29 @@ function PositionCardContent({
   const parsedWithdraw = parseAmountRaw(withdrawAmount, product.decimals);
   const [unwrapAmount, setUnwrapAmount] = useState("");
   const [selectedRedemptionKeys, setSelectedRedemptionKeys] = useState<string[]>([]);
+  const selectableRedeemInventory = useMemo(
+    () =>
+      product.redeemInventory.filter((position) => {
+        if (position.blockedUntilNextEpoch) return false;
+        if (
+          product.variant === "veMEZO" &&
+          position.lockedAmountRaw > product.userAvailableBalanceRaw
+        ) {
+          return false;
+        }
+        return true;
+      }),
+    [product.redeemInventory, product.userAvailableBalanceRaw, product.variant],
+  );
   const selectedRedemptionKeysResolved = useMemo(() => {
-    const availableKeys = new Set(product.redeemInventory.map((position) => position.key));
-    const next = selectedRedemptionKeys.filter((key) => availableKeys.has(key));
+    const selectableKeys = new Set(selectableRedeemInventory.map((position) => position.key));
+    const next = selectedRedemptionKeys.filter((key) => selectableKeys.has(key));
     if (next.length > 0) return next;
 
-    const fallback = product.redeemInventory[0]?.key;
+    const fallback = selectableRedeemInventory[0]?.key;
     return fallback ? [fallback] : [];
-  }, [product.redeemInventory, selectedRedemptionKeys]);
-  const selectedRedemptionPositions = product.redeemInventory.filter((position) =>
+  }, [selectableRedeemInventory, selectedRedemptionKeys]);
+  const selectedRedemptionPositions = selectableRedeemInventory.filter((position) =>
     selectedRedemptionKeysResolved.includes(position.key),
   );
   /** Selected inventory free size after withdrawManaged (weight + locked-managed rewards). */
@@ -202,6 +219,9 @@ function PositionCardContent({
     (total, position) => total + position.lockedAmountRaw,
     0n,
   );
+  const epochLockedInventoryCount = product.redeemInventory.filter(
+    (position) => position.blockedUntilNextEpoch,
+  ).length;
   const venftSelectOptions = useMemo<VenftSelectOption[]>(
     () =>
       product.redeemInventory.map((position) => {
@@ -213,14 +233,24 @@ function PositionCardContent({
           product.decimals,
           copy.asset,
         );
+        const disabledReason = position.blockedUntilNextEpoch
+          ? REDEEM_EPOCH_LOCK_REASON
+          : exceedsBalance
+            ? "Exceeds your redeemable balance"
+            : null;
+        const statusSuffix = position.blockedUntilNextEpoch
+          ? " · locked until next epoch"
+          : exceedsBalance
+            ? " · exceeds balance"
+            : "";
         return {
           value: position.key,
-          label: `#${position.tokenId.toString()} · ${amountLabel}${
-            exceedsBalance ? " · exceeds balance" : ""
-          }`,
+          label: `#${position.tokenId.toString()} · ${amountLabel}${statusSuffix}`,
           tokenId: position.tokenId.toString(),
           amountLabel,
           exceedsBalance,
+          blockedUntilNextEpoch: position.blockedUntilNextEpoch,
+          disabledReason,
         };
       }),
     [
@@ -286,7 +316,12 @@ function PositionCardContent({
         .test("valid-amount", function validateRedeemAmount(value) {
           if (product.variant === "veMEZO") {
             if (selectedRedemptionPositions.length === 0) {
-              return this.createError({ message: "Select at least one vault veNFT." });
+              return this.createError({
+                message:
+                  selectableRedeemInventory.length === 0 && product.redeemInventory.length > 0
+                    ? "All vault inventory is locked until the next epoch."
+                    : "Select at least one vault veNFT.",
+              });
             }
             if (selectedRedemptionTotalRaw <= 0n) {
               return this.createError({
@@ -418,17 +453,21 @@ function PositionCardContent({
                 placeholder={
                   product.redeemInventory.length === 0
                     ? "No vault inventory available yet"
-                    : "Select one or more veNFTs…"
+                    : selectableRedeemInventory.length === 0
+                      ? "No redeemable veNFTs this epoch"
+                      : "Select one or more veNFTs…"
                 }
                 noOptionsMessage={() => "No vault inventory available for redemption yet."}
-                isOptionDisabled={(option) => option.exceedsBalance}
+                isOptionDisabled={(option) =>
+                  option.blockedUntilNextEpoch || option.exceedsBalance
+                }
                 formatOptionLabel={(option, { context }) =>
                   context === "menu" ? (
                     <div className="flex min-w-0 flex-col gap-0.5 py-0.5">
                       <span className="font-medium text-foreground">#{option.tokenId}</span>
                       <span className="text-xs text-muted">
                         {option.amountLabel}
-                        {option.exceedsBalance ? " · exceeds your balance" : ""}
+                        {option.disabledReason ? ` · ${option.disabledReason}` : ""}
                       </span>
                     </div>
                   ) : (
@@ -456,11 +495,22 @@ function PositionCardContent({
                   )}
                   . Remove larger veNFTs so the selected total fits your balance
                   {(() => {
-                    const fit = product.redeemInventory.find(
+                    const fit = selectableRedeemInventory.find(
                       (item) => item.lockedAmountRaw <= product.userAvailableBalanceRaw,
                     );
                     return fit ? ` (e.g. #${fit.tokenId.toString()} alone).` : ".";
                   })()}
+                </p>
+              ) : null}
+              {epochLockedInventoryCount > 0 ? (
+                <p className="text-xs text-amber-900 dark:text-amber-100">
+                  {epochLockedInventoryCount === product.redeemInventory.length
+                    ? "All vault inventory was deposited or voted in this epoch, so Mezo blocks redeem until the next epoch."
+                    : `${epochLockedInventoryCount} vault veNFT${
+                        epochLockedInventoryCount === 1 ? "" : "s"
+                      } deposited or voted this epoch ${
+                        epochLockedInventoryCount === 1 ? "is" : "are"
+                      } locked until the next epoch and cannot be selected.`}
                 </p>
               ) : null}
             </div>

@@ -3,8 +3,9 @@
 import { useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { parseAbiItem, type Abi, type Address, type PublicClient } from "viem";
-import { useChainId, usePublicClient, useReadContracts } from "wagmi";
+import { useChainId, usePublicClient, useReadContract, useReadContracts } from "wagmi";
 import { getEarnProtocolConfig } from "@/contracts/earn";
+import { MEZO_VOTER_ABI } from "@/contracts/mezo-voter";
 import { useKnownMezoTokenBalance } from "@/components/shared/use-known-mezo-token-balance";
 import { useErc20MetadataMap } from "@/lib/web3/use-erc20-metadata";
 import { getActiveChain, resolveAppEnvironment } from "@/lib/config/chains";
@@ -12,6 +13,7 @@ import {
   detailReadQueryOptions,
   staticReadQueryOptions,
 } from "@/lib/web3/read-query-options";
+import { useChainTime } from "@/lib/web3/use-chain-time";
 import {
   readAddress,
   readBigint,
@@ -28,6 +30,7 @@ import {
 } from "@/components/features/earn/utils/tranche";
 import { selectEarnUserPositions } from "@/components/features/earn/earn-asset";
 import { earnAprProductKey } from "@/components/features/earn/utils/apr";
+import { isRedeemBlockedThisEpoch } from "@/components/features/earn/utils/redeem-epoch-lock";
 
 export type EarnVariant = "veBTC" | "veMEZO";
 
@@ -38,6 +41,10 @@ export type EarnTokenInfo = {
   decimals: number;
   balanceRaw: bigint;
 };
+
+/** Shown on redeem inventory that Mezo will reject until the next epoch. */
+export const REDEEM_EPOCH_LOCK_REASON =
+  "Deposited or voted this epoch — unlocks next epoch";
 
 /** Vault-held veNFT inventory that can satisfy a Ledger.redeem call. */
 export type EarnRedeemInventory = {
@@ -55,6 +62,11 @@ export type EarnRedeemInventory = {
    */
   shareAmountRaw: bigint;
   unlockTime: bigint | null;
+  /**
+   * True when Mezo `AlreadyVotedOrDeposited` would block withdrawManaged this epoch
+   * (`voter.lastVoted(tokenId) >= epochStart`). Free (non-managed) inventory stays false.
+   */
+  blockedUntilNextEpoch: boolean;
 };
 
 export type EarnProduct = {
@@ -965,6 +977,84 @@ export function useEarnProductDetails(
     },
   });
 
+  const managedInventoryTokenIds = useMemo(() => {
+    if (!inventoryMetaReads.data || inventoryTokenIds.length === 0) return [] as bigint[];
+    return inventoryTokenIds.filter((_tokenId, index) => {
+      const base = index * REDEEM_INVENTORY_META_READS;
+      const lock = parseLockedValue(inventoryMetaReads.data?.[base]?.result);
+      if (lock.amount > 0n) return false;
+      const managedTokenId = readBigint(inventoryMetaReads.data?.[base + 1]?.result);
+      return Boolean(managedTokenId && managedTokenId !== 0n);
+    });
+  }, [inventoryMetaReads.data, inventoryTokenIds]);
+
+  const voterRead = useReadContract({
+    address: product.veNFT ?? undefined,
+    abi: veNftAbi as Abi | undefined,
+    functionName: "voter",
+    chainId,
+    query: {
+      enabled: Boolean(enabled && product.veNFT && veNftAbi && managedInventoryTokenIds.length > 0),
+      ...staticReadQueryOptions,
+    },
+  });
+  const voterAddress = readAddress(voterRead.data);
+
+  const { chainTimestamp } = useChainTime();
+
+  const epochStartRead = useReadContract({
+    address: voterAddress ?? undefined,
+    abi: MEZO_VOTER_ABI,
+    functionName: "epochStart",
+    args: chainTimestamp != null ? [chainTimestamp] : undefined,
+    chainId,
+    query: {
+      enabled: Boolean(enabled && voterAddress && chainTimestamp != null),
+      ...detailReadQueryOptions,
+    },
+  });
+  const epochStart = readBigint(epochStartRead.data);
+
+  const lastVotedContracts = useMemo(() => {
+    if (!voterAddress || managedInventoryTokenIds.length === 0) {
+      return [] as Array<{
+        address: Address;
+        abi: Abi;
+        functionName: string;
+        args?: readonly unknown[];
+        chainId: number;
+      }>;
+    }
+    return managedInventoryTokenIds.map((tokenId) => ({
+      address: voterAddress,
+      abi: MEZO_VOTER_ABI as Abi,
+      functionName: "lastVoted",
+      args: [tokenId] as const,
+      chainId,
+    }));
+  }, [chainId, managedInventoryTokenIds, voterAddress]);
+
+  const lastVotedReads = useReadContracts({
+    allowFailure: true,
+    contracts: lastVotedContracts,
+    query: {
+      enabled: lastVotedContracts.length > 0,
+      ...detailReadQueryOptions,
+    },
+  });
+
+  const blockedManagedTokenIds = useMemo(() => {
+    const blocked = new Set<string>();
+    if (epochStart == null) return blocked;
+    managedInventoryTokenIds.forEach((tokenId, index) => {
+      const lastVoted = readBigint(lastVotedReads.data?.[index]?.result) ?? 0n;
+      if (isRedeemBlockedThisEpoch(lastVoted, epochStart)) {
+        blocked.add(tokenId.toString());
+      }
+    });
+    return blocked;
+  }, [epochStart, lastVotedReads.data, managedInventoryTokenIds]);
+
   const weightTargets = useMemo(() => {
     if (!product.veNFT || inventoryTokenIds.length === 0 || !inventoryMetaReads.data) {
       return [] as Array<{ tokenId: bigint; managedTokenId: bigint }>;
@@ -1140,11 +1230,13 @@ export function useEarnProductDetails(
         lockedAmountRaw,
         shareAmountRaw,
         unlockTime,
+        blockedUntilNextEpoch: blockedManagedTokenIds.has(tokenId.toString()),
       });
     }
 
     return positions;
   }, [
+    blockedManagedTokenIds,
     inventoryMetaReads.data,
     inventoryTokenIds,
     lockedRewardByManagedId,
@@ -1177,6 +1269,9 @@ export function useEarnProductDetails(
     snapshot.refresh();
     void inventoryReads.refetch();
     void inventoryMetaReads.refetch();
+    void voterRead.refetch();
+    void epochStartRead.refetch();
+    void lastVotedReads.refetch();
     void managedRewardReads.refetch();
     void weightAndEarnedReads.refetch();
     void queryClient.invalidateQueries({ queryKey: [EARN_APR_QUERY_PREFIX] });
@@ -1195,6 +1290,7 @@ export function useEarnProductDetails(
       snapshot.isFetching ||
       inventoryReads.isFetching ||
       inventoryMetaReads.isFetching ||
+      lastVotedReads.isFetching ||
       managedRewardReads.isFetching ||
       weightAndEarnedReads.isFetching ||
       aprQuery.isFetching,
