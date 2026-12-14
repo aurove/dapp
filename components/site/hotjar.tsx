@@ -2,12 +2,15 @@
 
 import Script from "next/script";
 
+import { useProductionAnalyticsHost } from "@/lib/analytics/use-production-analytics-host";
+
 /** Hotjar site id for Aurove (https://insights.hotjar.com). */
 const HOTJAR_ID = 6754703;
 const HOTJAR_SV = 6;
 
 export function Hotjar() {
-  if (process.env.NODE_ENV !== "production") {
+  const enabled = useProductionAnalyticsHost();
+  if (!enabled) {
     return null;
   }
 

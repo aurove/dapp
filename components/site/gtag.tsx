@@ -2,11 +2,14 @@
 
 import Script from "next/script";
 
+import { useProductionAnalyticsHost } from "@/lib/analytics/use-production-analytics-host";
+
 /** Google Analytics 4 measurement ID for Aurove. */
 const GA_MEASUREMENT_ID = "G-6KVBQ6F29S";
 
 export function GTag() {
-  if (process.env.NODE_ENV !== "production") {
+  const enabled = useProductionAnalyticsHost();
+  if (!enabled) {
     return null;
   }
 
